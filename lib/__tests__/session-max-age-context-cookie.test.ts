@@ -45,6 +45,7 @@ const USER = 'user@example.org';
 const PASSWORD = 'correct horse battery staple';
 const BASIC = `Basic ${Buffer.from(`${USER}:${PASSWORD}`).toString('base64')}`;
 const BEARER = 'Bearer access-token-of-the-user';
+const LARGE_BEARER = 'Bearer ' + 'a'.repeat(6000);
 
 /** Requests the mail server got that carried the user's credential. */
 let upstream: string[];
@@ -52,7 +53,7 @@ let upstream: string[];
 function mailServer(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = String(input);
   const auth = new Headers(init?.headers).get('authorization');
-  if (auth === BASIC || auth === BEARER) upstream.push(`${init?.method ?? 'GET'} ${url}`);
+  if (auth === BASIC || auth === BEARER || auth === LARGE_BEARER) upstream.push(`${init?.method ?? 'GET'} ${url}`);
   if (url.endsWith('/.well-known/jmap')) {
     return Promise.resolve(Response.json({
       apiUrl: `${SERVER}/jmap/`,
@@ -66,7 +67,15 @@ function mailServer(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     ? (JSON.parse(init.body) as { methodCalls?: Array<[string, unknown, string]> }).methodCalls ?? []
     : [];
   return Promise.resolve(Response.json({
-    methodResponses: calls.map(([name, , id]) => [name, { accountId: 'acc', ids: [], list: [], total: 0 }, id]),
+    methodResponses: calls.map(([name, args, id]) => {
+      if (name === 'x:AppPassword/set' && auth === LARGE_BEARER) {
+        const request = args as { accountId?: string; create?: { new?: { description?: string } } };
+        if (request.accountId === 'acc' && request.create?.new?.description === 'Regression test') {
+          return [name, { accountId: 'acc', created: { new: { id: 'test-id', secret: 'mock-secret' } } }, id];
+        }
+      }
+      return [name, { accountId: 'acc', ids: [], list: [], total: 0 }, id];
+    }),
   }));
 }
 
@@ -87,14 +96,16 @@ async function restoreSession() {
   return PUT(new NextRequest('https://webmail.example/api/auth/session', { method: 'PUT', headers: SAME_ORIGIN }));
 }
 
-async function readMailThroughTheServer(slot: string | null = '0') {
+async function readMailThroughTheServer(slot: string | null = '0', createPassword = false) {
   const { POST } = await import('@/app/api/account/stalwart/jmap/route');
   return POST(new NextRequest('https://webmail.example/api/account/stalwart/jmap', {
     method: 'POST',
     headers: { ...SAME_ORIGIN, 'content-type': 'application/json', ...(slot === null ? {} : { 'X-JMAP-Cookie-Slot': slot }) },
     body: JSON.stringify({
-      using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
-      methodCalls: [['Email/query', { accountId: 'acc' }, '0']],
+      using: ['urn:ietf:params:jmap:core', createPassword ? 'urn:stalwart:jmap' : 'urn:ietf:params:jmap:mail'],
+      methodCalls: createPassword
+        ? [['x:AppPassword/set', { accountId: 'acc', create: { new: { description: 'Regression test' } } }, '0']]
+        : [['Email/query', { accountId: 'acc' }, '0']],
     }),
   }));
 }
@@ -239,6 +250,51 @@ describe('the maximum session length and the context cookie', () => {
     upstream = [];
     expect((await readMailThroughTheServer()).status).toBe(401);
     expect(upstream).toEqual([]);
+  });
+
+  it('forwards a verified large bearer context through the account JMAP proxy and expires all chunks', async () => {
+    const { POST } = await import('@/app/api/auth/stalwart-context/route');
+    const response = await POST(new NextRequest('https://webmail.example/api/auth/stalwart-context', {
+      method: 'POST',
+      headers: { ...SAME_ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ serverUrl: SERVER, username: USER, authHeader: LARGE_BEARER, slot: 2 }),
+    }));
+    expect(response.status).toBe(200);
+    expect(jar.has('jmap_stalwart_ctx_2__chunk_1')).toBe(true);
+    upstream = [];
+    const created = await readMailThroughTheServer('2', true);
+    expect(created.status).toBe(200);
+    expect(await created.json()).toEqual({
+      methodResponses: [['x:AppPassword/set', {
+        accountId: 'acc', created: { new: { id: 'test-id', secret: 'mock-secret' } },
+      }, '0']],
+    });
+    expect(upstream).toHaveLength(1);
+    at('17:00:01');
+    upstream = [];
+    expect((await readMailThroughTheServer('2')).status).toBe(401);
+    expect(upstream).toEqual([]);
+    expect([...jar.keys()].filter(name => name.startsWith('jmap_stalwart_ctx_2'))).toEqual([]);
+  });
+
+  it('rejects a partial large context before forwarding to JMAP and clears chunks on sign-out', async () => {
+    const { POST } = await import('@/app/api/auth/stalwart-context/route');
+    const response = await POST(new NextRequest('https://webmail.example/api/auth/stalwart-context', {
+      method: 'POST',
+      headers: { ...SAME_ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ serverUrl: SERVER, username: USER, authHeader: LARGE_BEARER, slot: 0 }),
+    }));
+    expect(response.status).toBe(200);
+    jar.delete('jmap_stalwart_ctx__chunk_1');
+    upstream = [];
+    expect((await readMailThroughTheServer()).status).toBe(401);
+    expect(upstream).toEqual([]);
+    const { DELETE } = await import('@/app/api/auth/session/route');
+    const logout = await DELETE(new NextRequest('https://webmail.example/api/auth/session?all=true', {
+      method: 'DELETE', headers: SAME_ORIGIN,
+    }));
+    expect(logout.status).toBe(200);
+    expect([...jar.keys()].filter(name => name.startsWith('jmap_stalwart_ctx'))).toEqual([]);
   });
 
   it('applies a maximum the admin lowered after the sign-in', async () => {

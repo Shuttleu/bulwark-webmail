@@ -1,7 +1,7 @@
 import type { cookies } from 'next/headers';
 import { clearSignInStamp, writeSignInStamp } from '@/lib/auth/session-age';
 import { decryptSession } from '@/lib/auth/crypto';
-import { asideSessionCookieName, sessionCookieName, stalwartAuthContextCookieName } from '@/lib/auth/session-cookie';
+import { asideSessionCookieName, sessionCookieName } from '@/lib/auth/session-cookie';
 import { activeImpersonationGrant } from '@/lib/impersonation/restore';
 import { getCookieOptions, getSignInCookieOptions } from '@/lib/oauth/cookie-config';
 import { clearCustomUpstream } from '@/lib/oauth/custom-upstream';
@@ -34,7 +34,7 @@ export interface ProviderSignIn {
  */
 export function clearSlotSignIn(cookieStore: CookieStore, slot: number): string | null {
   clearSlotTokenCookies(cookieStore, slot);
-  if (cookieStore.get(stalwartAuthContextCookieName(slot))) clearStalwartAuthContextInStore(cookieStore, slot);
+  clearStalwartAuthContextInStore(cookieStore, slot, true);
   if (holdsSupportSession(cookieStore, slot)) return null;
   const session = cookieStore.get(sessionCookieName(slot))?.value;
   if (!session) return null;

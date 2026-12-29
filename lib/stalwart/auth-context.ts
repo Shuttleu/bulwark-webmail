@@ -6,6 +6,7 @@ import { sessionCookieName, stalwartAuthContextCookieName } from '@/lib/auth/ses
 import { refreshTokenCookieName } from '@/lib/oauth/tokens';
 import { revokeWopiTokens, type WopiSignIn } from '@/lib/wopi/revocation';
 import { getSignInCookieOptions } from '@/lib/oauth/cookie-config';
+import { clearContextCookie, readContextCookie, writeContextCookie } from '@/lib/stalwart/context-cookie';
 
 export { stalwartAuthContextCookieName };
 
@@ -66,7 +67,7 @@ export function readStalwartAuthContextFromStore(
   cookieStore: CookieStore,
   slot: number,
 ): StalwartAuthContext | null {
-  const token = cookieStore.get(stalwartAuthContextCookieName(slot))?.value;
+  const token = readContextCookie(cookieStore, stalwartAuthContextCookieName(slot));
   if (!token) return null;
 
   const payload = decryptPayload(token, 'session-context');
@@ -165,7 +166,8 @@ export function setStalwartAuthContextInStore(
 ): void {
   const { signedInAt: _given, ...credential } = context;
   const signedInAt = signedInAtFor(cookieStore, slot, credential);
-  cookieStore.set(
+  writeContextCookie(
+    cookieStore,
     stalwartAuthContextCookieName(slot),
     encryptPayload({ ...credential, ...(signedInAt !== undefined ? { signedInAt } : {}) }, 'session-context'),
     getSignInCookieOptions(false),
@@ -177,6 +179,6 @@ export async function setStalwartAuthContext(slot: number, context: StalwartAuth
   setStalwartAuthContextInStore(cookieStore, slot, context);
 }
 
-export function clearStalwartAuthContextInStore(cookieStore: CookieStore, slot: number): void {
-  cookieStore.delete(stalwartAuthContextCookieName(slot));
+export function clearStalwartAuthContextInStore(cookieStore: CookieStore, slot: number, onlyIfPresent = false): void {
+  clearContextCookie(cookieStore, stalwartAuthContextCookieName(slot), onlyIfPresent);
 }
